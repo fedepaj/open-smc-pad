@@ -23,6 +23,8 @@ Sector 0 as the stock firmware reads it is the physical sector XOR an ENC keystr
 entries, each ENC-ciphered (key 0xFFFF) on its own, with a CRC16 over their last 30 bytes.
 """
 import argparse
+import hashlib
+import signal
 import struct
 import subprocess
 import sys
@@ -42,9 +44,21 @@ SECTOR = 0x1000
 CHUNK = 1024                    # the stock firmware's write limit
 DFU_ID = "1209:0002"
 
+# Where the stock firmware's VM starts. Below it the flash is SFC-encrypted and SINCO reads
+# come back decrypted; from it on, reads are what is stored. 004: 0x26000. 003: 0x67000.
+KNOWN_VM = {"SMC-PAD_003": 0x67000, "SMC-PAD_004": 0x26000}
+# JieLi's uboot as found on the pad this was checked on (fw 003). The boot process is only
+# understood for a known one.
+KNOWN_UBOOT = {"f0299cee29deeda8e7817bbcf5002cca7a91ecf411060d0e1c8739df698f95ff"}
+UBOOT_AT, UBOOT_LEN = 0xA0, 0xE4C
+STOCK_END = 0x26000             # the stock program is below this on every known version
+
 
 def say(msg):
-    print(msg, flush=True)
+    try:
+        print(msg, flush=True)
+    except (OSError, ValueError):   # a closed terminal or pipe must not stop a write half way
+        pass
 
 
 def die(msg):
@@ -93,16 +107,51 @@ def with_boot_dir(phys, target):
 
 # ------------------------------------------------------------------ the link
 
+def open_link():
+    # macOS loses the first reply if the port is opened before CoreMIDI is up.
+    import mido
+    mido.get_input_names()
+    mido.get_output_names()
+    time.sleep(1)
+    return FlashLink()
+
+
 class Pad:
     def __init__(self, dry_run):
-        self.link = FlashLink()
+        self.link = open_link()
         self.dry = dry_run
-        self.link.drain()
-        self.link.send(0x11)
-        r = self.link.recv(1.0)
-        if not r or r[0] != 0x11:
+        self.vm = None          # set by detect_layout()
+        for _ in range(3):
+            self.link.drain()
+            self.link.send(0x11)
+            r = self.link.recv(1.0)
+            if r and r[0] == 0x11:
+                break
+        else:
             die("the stock firmware does not answer on SINCO SMC-PAD-Private")
         self.name = r[1].rstrip(b"\0").decode(errors="replace")
+
+    def detect_layout(self):
+        """Read the VM start from the pad's own directory; refuse anything unexpected."""
+        area = self.read(DEST, 0x200)
+        for i, e in enumerate(J.read_dir(area)):
+            raw = area[i * 32:i * 32 + 32]
+            if J.crc16(raw[2:]) != struct.unpack_from("<H", raw)[0]:
+                die(f"directory entry {i} has a bad CRC")
+            if e.name.split(b"\0")[0].rstrip(b"\xff") == b"VM":
+                self.vm = e.offset
+        if self.name not in KNOWN_VM:
+            die(f"{self.name}: its flash layout has not been checked, not touching it")
+        if self.vm != KNOWN_VM[self.name]:
+            die(f"VM starts at {self.vm and hex(self.vm)}, expected {KNOWN_VM[self.name]:#x} on {self.name}")
+
+    def stored(self, addr, n):
+        """The bytes physically in flash at addr (not sector 0): re-encrypts what the
+        stock firmware decrypted on the way out."""
+        assert self.vm and addr >= DEST and addr % SECTOR == 0
+        view = self.read(addr, n)
+        low = max(0, min(n, self.vm - addr))
+        return (J.sfc_encrypt_at(view[:low], addr) if low else b"") + view[low:]
 
     def read(self, addr, n):
         out = b""
@@ -126,6 +175,77 @@ class Pad:
                 die(f"write {addr + o:#x} failed ({info})")
 
 
+def read_sector0(pad, K):
+    return bytes(x ^ y for x, y in zip(pad.read(0, SECTOR), K))
+
+
+def try_write_sector0(pad, data, K, attempts=None):
+    """Make sector 0 read back as `data`; attempts=None means never give up.
+
+    It is only ever erased straight after a complete read showed it is not already `data`:
+    a write that landed, followed by a lost reply, must not be erased again. Nothing raised
+    in here gets out, so the script cannot leave while the sector is erased."""
+    tries = erased = 0
+    while attempts is None or tries < 60:       # about a minute of lost replies
+        tries += 1
+        try:
+            if read_sector0(pad, K) == data:
+                return True
+            if attempts is not None and erased == attempts:
+                return False
+            erased += 1
+            pad.link.erase(0, 0)                    # replies are not trusted, reading back is
+            for o in range(0, SECTOR, CHUNK):
+                pad.link.write(0, o, data[o:o + CHUNK])
+        except Exception as e:
+            say(f"   sector 0, try {tries}: {e}  (keep the pad plugged in and switched on)")
+            time.sleep(1)
+            try:
+                pad.link = open_link()              # the port may have gone and come back
+            except Exception as e2:
+                say(f"   cannot reopen the port: {e2}")
+    return False
+
+
+def switch_boot_slot(pad, old, new, K):
+    """The one step that can brick the pad: ignore anything that would stop it half way."""
+    signals = [getattr(signal, n) for n in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT", "SIGTSTP")
+               if hasattr(signal, n)]
+    previous = {n: signal.signal(n, signal.SIG_IGN) for n in signals}
+    try:
+        if try_write_sector0(pad, new, K, attempts=5):
+            return
+        say("!! sector 0 would not take the change: putting the original back")
+        try_write_sector0(pad, old, K)              # returns only once it reads back
+        die("restored: nothing changed in how the pad boots")
+    finally:
+        for n, handler in previous.items():
+            signal.signal(n, handler)
+
+
+def preflight(pad, phys, backup):
+    """Refuse to write unless this is the pad, and the boot code, that we understand.
+
+    Required on 003. On 004, where the install was first proven, it only runs with --backup."""
+    if pad.name != "SMC-PAD_003" and not backup:
+        return
+    uboot = hashlib.sha256(phys[UBOOT_AT:UBOOT_AT + UBOOT_LEN]).hexdigest()
+    if pad.name == "SMC-PAD_003" and uboot not in KNOWN_UBOOT:
+        die(f"unknown uboot ({uboot[:16]}...): this boot process has not been checked")
+    if not backup:
+        die("on 003, --backup <full 512 KB dump of this pad> is required (host/sinco_dump.py)")
+    saved = Path(backup).read_bytes()
+    if len(saved) != 0x80000:
+        die("the backup is not 512 KB")
+    say(f"   comparing the pad with the backup up to {pad.vm:#x}")
+    live = pad.read(0, pad.vm)
+    differ = [a for a in range(0, pad.vm, SECTOR) if live[a:a + SECTOR] != saved[a:a + SECTOR]]
+    # an earlier attempt may have left the installer's own range changed; nothing else may be
+    bad = [a for a in differ if not INSTALL_DIR <= a < STAGE_END]
+    if bad:
+        die(f"the pad differs from the backup at {', '.join(hex(a) for a in bad[:6])}")
+
+
 def build_installer_area(pad):
     """The installer as an app area for INSTALL_DIR, directory modelled on the pad's own."""
     template = J.read_dir(pad.read(DEST, 0x120))
@@ -145,6 +265,7 @@ def in_dfu():
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--dry-run", action="store_true", help="read and check everything, write nothing")
+    ap.add_argument("--backup", help="full dump of this pad (required on 003 unless --dry-run)")
     ap.add_argument("--app", default=str(ROOT / "work/flash/fw_area.bin"),
                     help="application area to write over DFU at the end")
     a = ap.parse_args()
@@ -155,7 +276,11 @@ def main():
         die("not an SMC-PAD")
 
     K = sector0_keystream()
-    phys = bytes(x ^ y for x, y in zip(pad.read(0, SECTOR), K))
+    phys = read_sector0(pad, K)
+    pad.detect_layout()
+    say(f"   VM starts at {pad.vm:#x}: reads below it are decrypted")
+    if a.backup or not a.dry_run:     # a plain dry run needs no dump
+        preflight(pad, phys, a.backup)
     off, boot_dir = app_dir_head(phys)
     say(f"   sector 0: {len(entries(phys))} entries, app_dir_head at +{off:#x} -> {boot_dir:#x}")
     if boot_dir not in (DEST, INSTALL_DIR):
@@ -166,17 +291,17 @@ def main():
     say(f"   installer {len(installer):#x} bytes at {INSTALL_DIR:#x}, "
         f"staging {len(stage):#x} bytes at {STAGE:#x}")
 
-    used = pad.read(INSTALL_DIR, STAGE_END - INSTALL_DIR)
+    used = pad.stored(INSTALL_DIR, STAGE_END - INSTALL_DIR)
     if used.count(0xFF) != len(used):
-        say("   note: the target area was not blank (an earlier attempt?): it gets erased")
+        say("   note: the target area is not blank (on 003 it is inside the stock sample pack):"
+            " it gets erased")
 
     say("== writing the installer and the staging area")
     raw = J.sfc_encrypt_at(installer, INSTALL_DIR)
     pad.write(INSTALL_DIR, raw)
     pad.write(STAGE, stage)
     if not a.dry_run:
-        # above the stock firmware's VM start the read path is raw: compare directly
-        if pad.read(INSTALL_DIR, len(raw)) != raw or pad.read(STAGE, len(stage)) != stage:
+        if pad.stored(INSTALL_DIR, len(raw)) != raw or pad.stored(STAGE, len(stage)) != stage:
             die("read-back mismatch in free flash (sector 0 untouched, nothing to undo)")
         say("   read back OK")
 
@@ -187,18 +312,13 @@ def main():
         say("   dry run: stopping here, nothing was written")
         return
     if boot_dir != INSTALL_DIR:
-        pad.write(0, new_phys)
-        back = bytes(x ^ y for x, y in zip(pad.read(0, SECTOR), K))
-        if back != new_phys:
-            say("!! sector 0 did not read back as written: putting the original back")
-            pad.write(0, phys)
-            back = bytes(x ^ y for x, y in zip(pad.read(0, SECTOR), K))
-            die("restored" if back == phys else
-                "COULD NOT RESTORE SECTOR 0 -- do not power off; keep this output and ask")
+        switch_boot_slot(pad, phys, new_phys, K)
     say("   sector 0 OK")
 
-    say("\n>> now switch the pad OFF and ON again: the installer replaces the stock firmware\n"
-        "   (a few seconds), then the bootloader comes up as DFU " + DFU_ID)
+    say("\n>> now switch the pad OFF and ON again, ONCE, with USB left in: the installer replaces\n"
+        "   the stock firmware. Do not touch the switch again until the SHIFT light blinks.\n"
+        "   The bootloader then comes up as DFU " + DFU_ID + " (macOS may ask to allow the device).\n"
+        "   If this script gives up waiting, do NOT run it again: run host/dfu_flash.sh <app>.")
     for _ in range(600):
         if in_dfu():
             break
